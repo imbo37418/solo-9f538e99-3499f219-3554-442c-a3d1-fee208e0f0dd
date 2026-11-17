@@ -21,12 +21,13 @@ th { background: #f5f5f5; white-space: nowrap; }
 pre { background: #f7f7f7; padding: 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 .pill { padding: 1px 8px; border-radius: 10px; font-size: 11px; white-space: nowrap; }
 .st-active { background: #e7f5ff; } .st-closed { background: #ebfbee; } .st-error { background: #fff5f5; }
+.st-waiting { background: #fff4e6; } .st-rejected { background: #ffe3e3; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
 <h1>TCP 延迟代理 <span class="muted">慢链路下“上传结束却收不到回执”复现工具</span></h1>
-<div class="sub">延迟自代理读到字节起算，连续数据流水发送（不按块累加等待）；每向应用缓冲 ≤ 64 KiB，满则暂停该向读取；单向 EOF 先冲刷待发字节再转发半关闭，反向继续到结束。</div>
+<div class="sub">延迟自代理读到字节起算，连续数据流水发送（不按块累加等待）；每向应用缓冲 ≤ 64 KiB，满则暂停该向读取；单向 EOF 先冲刷待发字节再转发半关闭，反向继续到结束。并发名额按接入顺序分配：等待中的连接不连接目标，入场后完整转发其已发数据与上行半关闭。</div>
 
 <div class="card">
   <h2>代理配置</h2>
@@ -34,18 +35,22 @@ pre { background: #f7f7f7; padding: 10px; border-radius: 6px; white-space: pre-w
   <div><label>目标地址</label><input id="target_host" size="14"> : <input id="target_port" type="number" style="width:90px"></div>
   <div><label>上行延迟 (ms)</label><input id="up_delay_ms" type="number" min="0" style="width:110px"> <span class="muted">客户端 → 目标</span></div>
   <div><label>下行延迟 (ms)</label><input id="down_delay_ms" type="number" min="0" style="width:110px"> <span class="muted">目标 → 客户端</span></div>
+  <div><label>同时转发数</label><input id="max_active" type="number" min="1" max="16" style="width:110px"> <span class="muted">1～16，正在转发（含传输与清理）的连接名额</span></div>
+  <div><label>等待数</label><input id="max_waiting" type="number" min="0" max="32" style="width:110px"> <span class="muted">0～32，名额满时按接入顺序排队；队列满即拒绝</span></div>
+  <div><label>最长等待 (秒)</label><input id="max_wait_s" type="number" min="1" max="30" step="1" style="width:110px"> <span class="muted">1～30，等待超时即关闭连接并记录原因</span></div>
   <div style="margin-top:8px"><button id="saveBtn">保存配置</button> <span id="cfgStatus"></span></div>
-  <div class="muted" style="margin-top:6px">每条连接沿用建立时的配置，新配置只影响之后建立的连接；修改监听地址/端口会重启监听器（已有连接不受影响）。</div>
+  <div class="muted" style="margin-top:6px">每条连接沿用建立时的配置（含目标、延迟、等待上限与时限），新配置只影响之后建立的连接；修改监听地址/端口会重启监听器（已有连接不受影响）。调低同时转发数不打断已入场连接，调高后按排队顺序放行。</div>
 </div>
 
 <div class="card">
   <h2>上传试传（浏览器 → 本服务 → 经延迟代理 → 目标，读取回执）</h2>
   <input type="file" id="file"> <button id="upBtn">开始试传</button> <span id="upStatus"></span>
+  <div class="muted" style="margin-top:4px">若连接因队列满/等待超时被拒绝或目标拒连，这里会显示失败原因，不会显示上传成功。</div>
   <pre id="upResult" style="display:none"></pre>
 </div>
 
 <div class="card">
-  <h2>活动连接 <span class="muted" id="activeCount"></span></h2>
+  <h2>活动连接 <span class="muted" id="activeCount"></span> <span class="muted" id="slotInfo"></span></h2>
   <div id="activeWrap"></div>
 </div>
 
@@ -60,12 +65,14 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const fmtNum = n => (n ?? 0).toLocaleString();
 const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleTimeString() : "-";
 
+const CFG_KEYS = ["listen_host","listen_port","target_host","target_port",
+  "up_delay_ms","down_delay_ms","max_active","max_waiting","max_wait_s"];
+
 async function loadConfig() {
   const r = await fetch("/api/config");
   const d = await r.json();
   const c = d.config;
-  for (const k of ["listen_host","listen_port","target_host","target_port","up_delay_ms","down_delay_ms"])
-    $(k).value = c[k];
+  for (const k of CFG_KEYS) $(k).value = c[k];
   $("cfgStatus").innerHTML = d.listening
     ? `<span class="ok">● 监听中 ${esc(c.listen_host)}:${c.listen_port} → ${esc(c.target_host)}:${c.target_port}</span>`
     : `<span class="err">● 未监听：${esc(d.listen_error || "未启动")}</span>`;
@@ -79,14 +86,23 @@ async function saveConfig() {
     target_port: +$("target_port").value,
     up_delay_ms: +$("up_delay_ms").value,
     down_delay_ms: +$("down_delay_ms").value,
+    max_active: +$("max_active").value,
+    max_waiting: +$("max_waiting").value,
+    max_wait_s: +$("max_wait_s").value,
   };
+  const checks = [[body.max_active >= 1 && body.max_active <= 16, "同时转发数须为 1～16"],
+    [body.max_waiting >= 0 && body.max_waiting <= 32, "等待数须为 0～32"],
+    [body.max_wait_s >= 1 && body.max_wait_s <= 30, "最长等待须为 1～30 秒"]];
+  for (const [ok, msg] of checks) {
+    if (!ok) { $("cfgStatus").innerHTML = `<span class="err">${msg}</span>`; return; }
+  }
   $("cfgStatus").textContent = "保存中…";
   try {
     const r = await fetch("/api/config", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const d = await r.json();
-    if (!r.ok) throw new Error(JSON.stringify(d));
+    if (!r.ok) throw new Error(JSON.stringify(d.detail ?? d));
     $("cfgStatus").innerHTML = d.listening
-      ? `<span class="ok">已保存，监听中 ${esc(d.config.listen_host)}:${d.config.listen_port} → ${esc(d.config.target_host)}:${d.config.target_port}</span>`
+      ? `<span class="ok">已保存，监听中 ${esc(d.config.listen_host)}:${d.config.listen_port} → ${esc(d.config.target_host)}:${d.config.target_port}；同时转发 ${d.config.max_active}，等待 ${d.config.max_waiting}，最长等待 ${d.config.max_wait_s}s</span>`
       : `<span class="err">已保存，但监听失败：${esc(d.listen_error)}</span>`;
   } catch (e) {
     $("cfgStatus").innerHTML = `<span class="err">保存失败：${esc(e.message)}</span>`;
@@ -95,29 +111,49 @@ async function saveConfig() {
 
 const HEAD = `<tr><th>ID</th><th>状态</th><th>客户端</th><th>目标</th>` +
   `<th>上行字节</th><th>下行字节</th><th>上行缓冲<br>当前/峰值</th><th>下行缓冲<br>当前/峰值</th>` +
-  `<th>延迟ms<br>上/下</th><th>回执（下行尾部）</th><th>开始</th><th>结束</th><th>错误</th></tr>`;
+  `<th>延迟ms<br>上/下</th><th>等待/入场</th><th>回执（下行尾部）</th><th>开始</th><th>结束</th><th>原因/错误</th></tr>`;
 
-function connRow(c) {
+const STATE_LABEL = {active: "转发中", waiting: "排队中", rejected: "已拒绝", closed: "已关闭", error: "错误"};
+
+function connRow(c, queuePos) {
   const receipt = (c.receipt || "").slice(-160);
-  return `<tr><td>${c.id}</td><td><span class="pill st-${c.state}">${c.state}</span></td>` +
+  const state = queuePos ? `排队中 #${queuePos}` : (STATE_LABEL[c.state] || c.state);
+  const wait = c.state === "waiting"
+    ? `${fmtWait(c.started_at)}` : (c.wait_s != null ? `${c.wait_s}s` : "-");
+  return `<tr><td>${c.id}</td><td><span class="pill st-${c.state}">${esc(state)}</span></td>` +
     `<td>${esc(c.client)}</td><td>${esc(c.target)}</td>` +
     `<td class="num">${fmtNum(c.up.bytes)}</td><td class="num">${fmtNum(c.down.bytes)}</td>` +
     `<td class="num">${fmtNum(c.up.queued)} / ${fmtNum(c.up.peak)}</td>` +
     `<td class="num">${fmtNum(c.down.queued)} / ${fmtNum(c.down.peak)}</td>` +
     `<td class="num">${c.up_delay_ms} / ${c.down_delay_ms}</td>` +
+    `<td class="num">${esc(wait)}</td>` +
     `<td>${esc(receipt)}</td><td>${fmtTime(c.started_at)}</td><td>${fmtTime(c.ended_at)}</td>` +
     `<td class="err">${esc(c.error || "")}</td></tr>`;
+}
+
+function fmtWait(startedAt) {
+  const s = Math.max(0, Date.now() / 1000 - startedAt);
+  return `已等 ${s.toFixed(1)}s`;
 }
 
 async function refresh() {
   try {
     const r = await fetch("/api/connections");
     const d = await r.json();
-    $("activeCount").textContent = `(${d.active.length})`;
+    const waiting = d.active.filter(c => c.state === "waiting")
+      .sort((a, b) => a.id - b.id);
+    const forwarded = d.active.filter(c => c.state !== "waiting");
+    const qpos = {};
+    waiting.forEach((c, i) => { qpos[c.id] = i + 1; });
+    $("activeCount").textContent = `(转发 ${forwarded.length}，排队 ${waiting.length})`;
+    const cfg = d.config;
+    $("slotInfo").textContent =
+      `名额 ${d.in_slot}/${cfg.max_active}，等待 ${d.waiting_count}/${cfg.max_waiting}，最长等待 ${cfg.max_wait_s}s`;
     $("activeWrap").innerHTML = d.active.length
-      ? `<table>${HEAD}${d.active.map(connRow).join("")}</table>` : `<div class="muted">无</div>`;
+      ? `<table>${HEAD}${waiting.map(c => connRow(c, qpos[c.id])).join("")}${forwarded.map(c => connRow(c)).join("")}</table>`
+      : `<div class="muted">无</div>`;
     $("histWrap").innerHTML = d.history.length
-      ? `<table>${HEAD}${d.history.map(connRow).join("")}</table>` : `<div class="muted">无</div>`;
+      ? `<table>${HEAD}${d.history.map(c => connRow(c)).join("")}</table>` : `<div class="muted">无</div>`;
   } catch (e) { /* 下次刷新重试 */ }
 }
 
@@ -135,9 +171,13 @@ async function doUpload() {
     const el = $("upResult");
     el.style.display = "block";
     el.textContent = JSON.stringify(d, null, 2);
-    $("upStatus").innerHTML = d.ok
-      ? `<span class="ok">完成：${fmtNum(d.bytes_sent)} 字节，${d.duration_ms} ms，回执：${esc(d.receipt || "")}</span>`
-      : `<span class="err">失败：${esc(d.error || ("HTTP " + r.status))}</span>`;
+    if (d.ok) {
+      $("upStatus").innerHTML = `<span class="ok">完成：${fmtNum(d.bytes_sent)} 字节，${d.duration_ms} ms，回执：${esc(d.receipt || "")}</span>`;
+    } else {
+      const why = d.reason || d.error || ("HTTP " + r.status);
+      const state = d.state ? `[${STATE_LABEL[d.state] || d.state}] ` : "";
+      $("upStatus").innerHTML = `<span class="err">${state}未成功：${esc(why)}</span>`;
+    }
   } catch (e) {
     $("upStatus").innerHTML = `<span class="err">请求失败：${esc(e.message)}</span>`;
   } finally {

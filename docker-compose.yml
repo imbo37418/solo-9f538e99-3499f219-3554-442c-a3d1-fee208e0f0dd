@@ -15,6 +15,9 @@ services:
       TARGET_PORT: "9000"
       UP_DELAY_MS: "300"         # 上行延迟：客户端 -> 目标
       DOWN_DELAY_MS: "300"       # 下行延迟：目标 -> 客户端
+      MAX_ACTIVE: "4"            # 同时转发数（1~16，可在网页上改）
+      MAX_WAITING: "8"           # 等待队列（0~32）
+      MAX_WAIT_S: "10"           # 最长等待秒数（1~30）
     ports:
       - "8000:8000"              # 网页 / API
       - "7000:7000"              # TCP 延迟代理（可直接对接设备/客户端）
